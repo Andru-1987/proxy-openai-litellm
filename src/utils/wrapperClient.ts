@@ -41,11 +41,22 @@ export async function callWrapper(body: WrapperRequest): Promise<string | unknow
   const contentType = response.headers.get("content-type") ?? "";
 
   if (contentType.includes("application/json")) {
-    const json = (await response.json()) as { data?: string };
-    return json?.data ?? json;
+    const json = await response.json();
+
+    // El wrapper puede devolver la respuesta en diferentes formatos.
+    // Logs muestran: { success: true, data: { prompt: "...", output: "..." } }
+    // Priorizamos data.output > data.result > data (objeto) > result (root) > data (root)
+    const data = json?.data;
+    if (data) {
+      return data.output ?? data.result ?? data;
+    }
+
+    return json?.result ?? json;
   }
 
-  return response.text();
+  const text = await response.text();
+  console.log("[DEBUG] Wrapper response text:", text);
+  return text;
 }
 
 export async function fetchWrapperModels(): Promise<string[] | null> {
