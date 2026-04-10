@@ -59,17 +59,31 @@ async function handleChatCompletions(req: Request, res: Response): Promise<void>
 
       if (stream) {
         // Streaming requiere manejo especial
-        // Por ahora, devolvemos como no-stream y el cliente maneja la sesión
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Connection", "keep-alive");
         res.setHeader("Transfer-Encoding", "chunked");
 
-        const content = typeof result.response.choices[0].message.content === "string"
-          ? result.response.choices[0].message.content
+        // Handle streaming response from ChatService (which returns chunks array)
+        if (Array.isArray(result.response)) {
+          // ChatService already built the chunks for streaming
+          for (const chunk of result.response) {
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            await sleep(20);
+          }
+          res.end();
+          logger.success(`stream done → model=${model} session=${result.sessionId}`);
+          return;
+        }
+
+        // Legacy: build chunks from non-streaming response
+        // Defensive: ensure choices exist
+        const firstChoice = result.response.choices?.[0];
+        const content = firstChoice 
+          ? (typeof firstChoice.message.content === "string" ? firstChoice.message.content : "")
           : "";
         
-        const toolCalls = result.response.choices[0].message.tool_calls;
+        const toolCalls = firstChoice?.message.tool_calls;
         const id = result.response.id;
         const created = result.response.created;
         

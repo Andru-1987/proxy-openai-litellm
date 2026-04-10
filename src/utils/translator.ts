@@ -10,6 +10,7 @@ import type {
   WrapperRequest,
   WrapperResponse,
 } from "../types.js";
+import { logger } from "./logger.js";
 
 export function toWrapperRequest(openaiBody: OpenAIChatCompletionRequest): WrapperRequest {
   const { model, messages, temperature, max_tokens, top_p, tools } = openaiBody;
@@ -43,6 +44,13 @@ export function toOpenAIResponse(
   stream = false
 ): OpenAIChatCompletionResponse | OpenAIChatCompletionChunk[] {
   const content = extractContent(wrapperResponse);
+  
+  // Handle empty/undefined content - return a safe response instead of crashing
+  if (!content || content === "{}" || content.trim() === "") {
+    logger.warn(`Wrapper returned empty content, returning default response`);
+    return createEmptyResponse(modelId);
+  }
+  
   const toolCalls = extractToolCalls(content); // <-- mover aqui, antes del if(stream)
 
   const id = `chatcmpl-${Date.now()}`;
@@ -157,6 +165,33 @@ function extractContent(response: string | WrapperResponse): string {
 
 function estimateTokens(text: string | undefined): number {
   return Math.ceil((text?.length ?? 0) / 4);
+}
+
+function createEmptyResponse(modelId: string): OpenAIChatCompletionResponse {
+  const id = `chatcmpl-${Date.now()}`;
+  const created = Math.floor(Date.now() / 1000);
+  
+  return {
+    id,
+    object: "chat.completion",
+    created,
+    model: modelId,
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: "assistant",
+          content: "",
+        },
+        finish_reason: "stop",
+      },
+    ],
+    usage: {
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+    },
+  };
 }
 
 export function buildStreamChunks(

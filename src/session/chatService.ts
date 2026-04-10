@@ -94,7 +94,55 @@ export class ChatService {
       const toolCalls = extractToolCalls(wrapperContent);
 
       // Generar respuesta OpenAI
-      const openaiResponse = toOpenAIResponse(wrapperContent, model, stream) as OpenAIChatCompletionResponse;
+      const rawResponse = toOpenAIResponse(wrapperContent, model, stream);
+      
+      // Handle streaming - returns array of chunks, not single response object
+      if (stream) {
+        // For streaming, return the chunks array directly
+        // The route handler will convert to SSE format
+        return {
+          response: rawResponse, // This is an array of chunks for streaming
+          sessionId: session.id,
+          requiresToolExecution: false,
+        } as ChatResult;
+      }
+      
+      // For non-streaming, rawResponse should be OpenAIChatCompletionResponse
+      const openaiResponse = rawResponse as OpenAIChatCompletionResponse;
+      
+      // Defensive check - ensure response is valid for non-streaming
+      if (!openaiResponse || !openaiResponse.choices || openaiResponse.choices.length === 0) {
+        // Try to create a safe response instead of crashing
+        logger.warn(`Session ${session.id}: wrapper returned invalid response, creating fallback`);
+        
+        const fallbackResponse: OpenAIChatCompletionResponse = {
+          id: `chatcmpl-${Date.now()}`,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: model,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: "Lo siento, hubo un problema al procesar la respuesta del modelo. Por favor, intenta de nuevo.",
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+          },
+        };
+        
+        return {
+          response: fallbackResponse,
+          sessionId: session.id,
+          requiresToolExecution: false,
+        };
+      }
 
       if (!stream && toolCalls && toolCalls.length > 0) {
         // Hay tool calls - verificar si son locales o externos
@@ -146,7 +194,10 @@ export class ChatService {
         });
 
         // Actualizar la respuesta con finish_reason "tool_calls"
-        openaiResponse.choices[0].finish_reason = "tool_calls";
+        // Defensive: ensure choices exist before accessing
+        if (openaiResponse.choices && openaiResponse.choices.length > 0) {
+          openaiResponse.choices[0].finish_reason = "tool_calls";
+        }
         
         logger.success(`Session ${session.id}: returning ${toolCalls.length} tool calls (${localToolCalls.length} local, ${externalToolCalls.length} external)`);
         
@@ -160,9 +211,14 @@ export class ChatService {
 
       // No hay tool calls - es la respuesta final
       // Agregar respuesta del assistant al historial
+      const assistantContent = openaiResponse.choices[0].message.content;
+      if (assistantContent === null) {
+        logger.warn(`Session ${session.id}: wrapper returned null content`);
+      }
+      
       const assistantMessage: OpenAIMessage = {
         role: "assistant",
-        content: openaiResponse.choices[0].message.content,
+        content: assistantContent ?? "",
       };
       session.messages.push(assistantMessage);
 
