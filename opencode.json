@@ -1,0 +1,51 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "vertex-wrapper": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Vertex Wrapper",
+      "options": {
+        "baseURL": "http://localhost:8080/v1"
+      },
+      "models": {
+        "gemini-2.5-pro": {
+          "name": "Gemini 2.5 Pro",
+          "limit": { "context": 1000000, "output": 65536 }
+        },
+        "gemini-2.5-flash": {
+          "name": "Gemini 2.5 Flash",
+          "limit": { "context": 1000000, "output": 65536 }
+        },
+        "gemini-2.5-flash-lite": {
+          "name": "Gemini 2.5 Flash Lite",
+          "limit": { "context": 1000000, "output": 8192 }
+        },
+        "gemini-2.0-flash": {
+          "name": "Gemini 2.0 Flash",
+          "limit": { "context": 1000000, "output": 8192 }
+        },
+        "meta-llama/llama-4-maverick-17b-128e-instruct": {
+          "name": "Llama 4 Maverick 17B",
+          "limit": { "context": 131072, "output": 8192 }
+        },
+        "llama3-8b-8192": {
+          "name": "Llama 3 8B",
+          "limit": { "context": 8192, "output": 8192 }
+        },
+        "openai/gpt-oss-20b": {
+          "name": "GPT OSS 20B",
+          "limit": { "context": 128000, "output": 16384 }
+        },
+        "gemma-3-27b-it": {
+          "name": "Gemma 3 27B",
+          "limit": { "context": 131072, "output": 8192 }
+        },
+        "gemma-3-12b-it": {
+          "name": "Gemma 3 12B",
+          "limit": { "context": 131072, "output": 8192 }
+        }
+      }
+    }
+  },
+  "model": "vertex-wrapper/gemini-2.5-flash"
+}
