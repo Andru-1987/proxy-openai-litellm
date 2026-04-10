@@ -4,14 +4,20 @@ import type {
   OpenAIChatCompletionChunk,
   OpenAIMessage,
   OpenAIContentPart,
+  OpenAIToolCall,
+  OpenAITool,
+  WrapperCommand,
   WrapperRequest,
   WrapperResponse,
 } from "../types.js";
 
 export function toWrapperRequest(openaiBody: OpenAIChatCompletionRequest): WrapperRequest {
-  const { model, messages, temperature, max_tokens, top_p } = openaiBody;
+  const { model, messages, temperature, max_tokens, top_p, tools } = openaiBody;
 
   const prompt = messagesToPrompt(messages);
+
+  // Convertir tools de formato OpenAI al formato que espera el wrapper
+  const wrapperTools = tools ? convertToolsToWrapper(tools) : undefined;
 
   return {
     modelo: model,
@@ -27,6 +33,7 @@ export function toWrapperRequest(openaiBody: OpenAIChatCompletionRequest): Wrapp
       email: process.env.WRAPPER_EMAIL,
       proyecto: process.env.WRAPPER_PROJECT,
     },
+    tools: wrapperTools,
   };
 }
 
@@ -36,12 +43,39 @@ export function toOpenAIResponse(
   stream = false
 ): OpenAIChatCompletionResponse | OpenAIChatCompletionChunk[] {
   const content = extractContent(wrapperResponse);
+  const toolCalls = extractToolCalls(content); // <-- mover aqui, antes del if(stream)
 
   const id = `chatcmpl-${Date.now()}`;
   const created = Math.floor(Date.now() / 1000);
 
   if (stream) {
-    return buildStreamChunks(content, id, created, modelId);
+    return buildStreamChunks(content, id, created, modelId, toolCalls ?? undefined); // <-- pasar toolCalls
+  }
+
+  // Si hay tool_calls, devolverlos en lugar del contenido
+  if (toolCalls && toolCalls.length > 0) {
+    return {
+      id,
+      object: "chat.completion",
+      created,
+      model: modelId,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: null, // Content es null cuando hay tool_calls
+            tool_calls: toolCalls,
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+      usage: {
+        prompt_tokens: estimateTokens(content) * 2,
+        completion_tokens: estimateTokens(content),
+        total_tokens: estimateTokens(content) * 3,
+      },
+    };
   }
 
   return {
@@ -68,11 +102,22 @@ export function toOpenAIResponse(
 }
 
 function messagesToPrompt(messages: OpenAIMessage[]): string {
-  if (!Array.isArray(messages) || messages.length === 0) return "";
-
   return messages
     .map((msg) => {
-      const role = msg.role === "user" ? "Usuario" : msg.role === "assistant" ? "Asistente" : "Sistema";
+      if (msg.role === "tool") {
+        const content = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+        return `Tool Result (${msg.tool_call_id ?? "unknown"}): ${content}`;
+      }
+      const role = msg.role === "user" ? "Usuario" 
+        : msg.role === "assistant" ? "Asistente" 
+        : "Sistema";
+      // manejo de assistant con tool_calls previos
+      if (msg.role === "assistant" && msg.tool_calls?.length) {
+        const calls = msg.tool_calls.map(tc => 
+          `[llamada a ${tc.function.name}(${tc.function.arguments})]`
+        ).join(", ");
+        return `${role}: ${calls}`;
+      }
       const content = typeof msg.content === "string" ? msg.content : extractMultipartContent(msg.content);
       return `${role}: ${content}`;
     })
@@ -118,9 +163,75 @@ export function buildStreamChunks(
   content: string,
   id: string,
   created: number,
-  modelId: string
+  modelId: string,
+  toolCalls?: OpenAIToolCall[]
 ): OpenAIChatCompletionChunk[] {
   const chunks: OpenAIChatCompletionChunk[] = [];
+
+  // Si hay tool_calls, enviarlos en chunks de streaming
+  if (toolCalls && toolCalls.length > 0) {
+    // Chunk inicial con role
+    chunks.push({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model: modelId,
+      choices: [
+        {
+          index: 0,
+          delta: { role: "assistant", content: null },
+          finish_reason: null,
+        },
+      ],
+    });
+
+    // Enviar cada tool_call como chunk
+    for (const toolCall of toolCalls) {
+      chunks.push({
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model: modelId,
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  id: toolCall.id,
+                  type: "function",
+                  function: {
+                    name: toolCall.function.name,
+                    arguments: toolCall.function.arguments,
+                  },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+    }
+
+    // Chunk final con finish_reason
+    chunks.push({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model: modelId,
+      choices: [
+        {
+          index: 0,
+          delta: {},
+          finish_reason: "tool_calls",
+        },
+      ],
+    });
+
+    return chunks;
+  }
+
+  // Streaming normal de texto
   const words = content.split(" ");
 
   chunks.push({
@@ -168,4 +279,125 @@ export function buildStreamChunks(
   });
 
   return chunks;
+}
+
+// ============================================
+// Tool Calls - Extracción de commands del wrapper
+// ============================================
+
+/**
+ * Detecta y extrae tool calls desde el contenido del wrapper.
+ * El wrapper puede devolver un JSON con: { command: "nombre", args: {...} }
+ * Lo convertimos al formato OpenAI: { id, type: "function", function: { name, arguments } }
+ */
+export function extractToolCalls(content: string): OpenAIToolCall[] | null {
+  if (!content) return null;
+
+  // Limpiar el contenido de markdown code blocks si los hay
+  const cleanedContent = content
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```$/g, "")
+    .trim();
+
+  // Intentar parsear como JSON
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleanedContent);
+  } catch {
+    // No es JSON válido, buscar patrón de command en texto
+    return extractToolCallsFromText(content);
+  }
+
+  // Caso 1: Es un objeto directo con command
+  if (isWrapperCommandObject(parsed)) {
+    return [convertWrapperCommandToToolCall(parsed)];
+  }
+
+  // Caso 2: Es un array de commands
+  if (Array.isArray(parsed)) {
+    const toolCalls: OpenAIToolCall[] = [];
+    for (const item of parsed) {
+      if (isWrapperCommandObject(item)) {
+        toolCalls.push(convertWrapperCommandToToolCall(item));
+      }
+    }
+    return toolCalls.length > 0 ? toolCalls : null;
+  }
+
+  return null;
+}
+
+/**
+ * Verifica si el objeto parseado tiene formato de command del wrapper
+ */
+function isWrapperCommandObject(obj: unknown): obj is WrapperCommand {
+  if (typeof obj !== "object" || obj === null) return false;
+  const o = obj as Record<string, unknown>;
+  return typeof o.command === "string" || typeof o.name === "string";
+}
+
+/**
+ * Convierte el formato del wrapper al formato de tool call de OpenAI
+ */
+function convertWrapperCommandToToolCall(command: WrapperCommand): OpenAIToolCall {
+  const toolName = command.command || command.name || "unknown_tool";
+  const args = command.args || command.arguments || {};
+
+  return {
+    id: `call_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
+    type: "function",
+    function: {
+      name: toolName,
+      arguments: JSON.stringify(args),
+    },
+  };
+}
+
+/**
+ * Extrae tool calls de texto plano cuando no es JSON válido
+ * Busca patrones como: { "command": "...", "args": {...} }
+ */
+function extractToolCallsFromText(content: string): OpenAIToolCall[] | null {
+  // Buscar objetos JSON embebidos en texto
+  const jsonPattern = /\{[^{}]*"command"[^{}]*\}/gi;
+  const matches = content.match(jsonPattern);
+
+  if (!matches) return null;
+
+  const toolCalls: OpenAIToolCall[] = [];
+  for (const match of matches) {
+    try {
+      const parsed = JSON.parse(match);
+      if (isWrapperCommandObject(parsed)) {
+        toolCalls.push(convertWrapperCommandToToolCall(parsed));
+      }
+    } catch {
+      // Skip invalid JSON
+    }
+  }
+
+  return toolCalls.length > 0 ? toolCalls : null;
+}
+
+// ============================================
+// Conversión de tools OpenAI → Wrapper
+// ============================================
+
+/**
+ * Convierte el formato de tools de OpenAI al formato que espera el wrapper.
+ * El wrapper espera un formato más simple.
+ */
+function convertToolsToWrapper(tools: OpenAITool[]): OpenAITool[] | undefined {
+  if (!tools || tools.length === 0) return undefined;
+  
+  // El wrapper interno espera un formato simplificado de tools
+  // Basado en el patrón que usa el wrapper: { command: "...", args: {...} }
+  return tools.map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.function.name,
+      description: tool.function.description ?? "",
+      parameters: tool.function.parameters ?? {},
+    },
+  })) as OpenAITool[];
 }
